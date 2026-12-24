@@ -1,0 +1,143 @@
+# hm-insurance 一键部署编排
+# 用法：cp .env.example .env 后填写，再 docker compose up -d --build
+# 首次启动较慢（Milvus 依赖 etcd + MinIO），耐心等 healthcheck 通过
+
+name: hm-insurance
+
+services:
+  # ---------- 业务数据库 ----------
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-insurance}
+      POSTGRES_USER: ${DB_USER:-insurance}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?请在 .env 中设置 DB_PASSWORD}
+      TZ: Asia/Shanghai
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-insurance} -d ${DB_NAME:-insurance}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    # 安全：数据库端口不对宿主机暴露，只在 compose 内网可访问
+
+  # ---------- 向量库 Milvus（standalone，依赖 etcd + MinIO）----------
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.18
+    restart: unless-stopped
+    environment:
+      ETCD_AUTO_COMPACTION_MODE: revision
+      ETCD_AUTO_COMPACTION_RETENTION: "1000"
+      ETCD_QUOTA_BACKEND_BYTES: "4294967296"
+      ETCD_SNAPSHOT_COUNT: "50000"
+    command: >
+      etcd -advertise-client-urls=http://etcd:2379
+      -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+    volumes:
+      - etcddata:/etcd
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    environment:
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+    command: minio server /minio_data
+    volumes:
+      - miniodata:/minio_data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  milvus:
+    image: milvusdb/milvus:v2.6.0
+    restart: unless-stopped
+    command: ["milvus", "run", "standalone"]
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+      MINIO_ACCESS_KEY_ID: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_ACCESS_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+      COMMON_STORAGETYPE: minio
+      # 条款检索用了 Milvus 内置 rerank（provider=ali / gte-rerank-v2）
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+    volumes:
+      - milvusdata:/var/lib/milvus
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      start_period: 90s
+      timeout: 20s
+      retries: 5
+
+  # ---------- 嵌入 / 本地模型服务 ----------
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollamadata:/root/.ollama
+    # 首启后执行一次：docker compose exec ollama ollama pull qwen3-embedding:0.6b
+
+  # ---------- 后端 FastAPI ----------
+  backend:
+    build:
+      context: ./agent-servie
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # 容器内用服务名互访，覆盖 .env 里的本机地址
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      MILVUS_HOST: milvus
+      MILVUS_PORT: "19530"
+      OLLAMA_HOST: http://ollama:11434
+      APP_HOST: 0.0.0.0
+      APP_PORT: "8001"
+      APP_DEBUG: "false"
+      TZ: Asia/Shanghai
+    depends_on:
+      postgres:
+        condition: service_healthy
+      milvus:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request;urllib.request.urlopen('http://127.0.0.1:8001/health')\""]
+      interval: 30s
+      start_period: 40s
+      timeout: 10s
+      retries: 5
+    # 后端不直接对外暴露，统一走前端 Nginx 的 /api 反代
+
+  # ---------- 前端 Nginx（静态文件 + /api 反代）----------
+  frontend:
+    build:
+      context: ./frontend
+    restart: unless-stopped
+    environment:
+      BACKEND_HOST: backend
+      BACKEND_PORT: "8001"
+    ports:
+      - "${HTTP_PORT:-80}:80"
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:
+  etcddata:
+  miniodata:
+  milvusdata:
+  ollamadata:

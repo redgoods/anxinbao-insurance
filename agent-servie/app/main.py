@@ -1,0 +1,93 @@
+import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+from app.core.config import settings
+from app.core.exceptions import ApplicationError
+from app.core.logging import configure_logging, get_logger
+
+from contextlib import asynccontextmanager
+
+from app.modules.chat_thread.exceptions import ChatThreadNotFoundError
+
+
+import sys
+from app.infra.checkpointer import (
+    close_checkpointer,
+    init_checkpointer,
+)
+
+# 初始化日志系统
+configure_logging(settings.logging.level)
+logger = get_logger(__name__)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logger.info(f"【{settings.app.name}】应用启动中...")
+
+    from app.infra.database import check_database, close_database
+    from app.agents.orchestrator import init_insurance_orchestrator
+    from app.rag import close_rag # 导入模块就会初始化
+
+    try:
+        # 1.检查业务数据库连接
+        await check_database()
+
+        # 2.初始化Checkpointer
+        checkpointer = await init_checkpointer()
+
+        # 3.初始化保险顾问Agent
+        app.state.agent = init_insurance_orchestrator(checkpointer)
+
+        yield
+    finally:
+        logger.info("应用关闭中... ")
+        # 4.关闭RAG资源
+        close_rag()
+        # 5.关闭Checkpointer连接池
+        await close_checkpointer()
+        # 6.关闭SQLAlchemy连接池
+        await close_database()
+
+app = FastAPI(
+    title=settings.app.name,
+    debug=settings.app.debug,
+    lifespan=lifespan,
+)
+
+
+from app.modules.chat.router import router as chat_router
+from app.modules.chat_thread.router import router as chat_thread_router
+from app.modules.product.router import router as product_router
+
+app.include_router(chat_router)
+app.include_router(chat_thread_router)
+app.include_router(product_router)
+
+
+@app.get("/health", summary="健康检查接口")
+async def health_check() -> dict[str, str]:
+    logger.info("执行健康检查")
+    return {"status": "ok"}
+
+# 统一异常处理, 发现是 ChatThreadNotFound 异常，返回对应的错误状态码和错误信息
+@app.exception_handler(ApplicationError)
+def handle_exception(request: Request, exc: ApplicationError):
+    logger.error(f"处理异常, 请求路径：{request.url}，异常信息：{exc}")
+    return JSONResponse(
+        status_code=exc.status_code,    # http状态码
+        content={
+            "code": exc.code,                # 错误码: error_code
+            "message": exc.message      # 错误信息: error_message
+        }
+    )
+
+
+if __name__ == "__main__":
+    uvicorn.run(
+        "app.main:app",
+        host=settings.app.host,
+        port=settings.app.port,
+        reload=False,
+        loop= "asyncio:SelectorEventLoop" if sys.platform == "win32" else "auto",
+    )
